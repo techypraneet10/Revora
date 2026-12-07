@@ -1,0 +1,40 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+build/
+dist/
+.venv/
+venv/
+
+# Caches & local databases
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.diffseal-cache/
+.revora-cache/
+*.db
+*.db-wal
+*.db-shm
+.diffseal-api.db*
+.revora-chat.db*
+
+# Credentials & secrets
+.env
+.env.*
+*.pem
+*.key
+*credentials*.json
+
+# Generated runtime & benchmark evidence
+.diffseal-evidence/
+.revora-evidence/
+.diffseal-benchmark/
+.revora-benchmark/
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo

@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: postgres:16.8-alpine3.21
+    environment:
+      POSTGRES_DB: diffseal
+      POSTGRES_USER: diffseal
+      POSTGRES_PASSWORD: ${REVORA_DB_PASSWORD:-${DIFFSEAL_DB_PASSWORD:-diffseal_local_dev}}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U diffseal"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  api:
+    image: ${REVORA_API_IMAGE:-${DIFFSEAL_API_IMAGE:-revora-api:rehearsal-v1}}
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+      args:
+        REVORA_BUILD_VERSION: ${REVORA_BUILD_VERSION:-${DIFFSEAL_BUILD_VERSION:-0.1.0}}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      REVORA_LOG_LEVEL: INFO
+      REVORA_EXTERNAL_WORKER: "1"
+      REVORA_EVIDENCE_ROOT: /evidence
+      REVORA_DATABASE_URL: postgresql://diffseal:${REVORA_DB_PASSWORD:-${DIFFSEAL_DB_PASSWORD:-diffseal_local_dev}}@postgres:5432/diffseal
+    volumes:
+      - diffseal_evidence:/evidence:ro
+
+  worker:
+    image: ${REVORA_API_IMAGE:-${DIFFSEAL_API_IMAGE:-revora-api:rehearsal-v1}}
+    command: ["python", "-m", "revora.worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TMPDIR: /work_staging
+      REVORA_EVIDENCE_ROOT: /evidence
+      REVORA_INDEX_CACHE_ROOT: /cache
+      REVORA_RUNTIME_IMAGE: diffseal-runner:py312
+      REVORA_WORK_VOLUME: diffseal_diffseal_work
+      REVORA_EVIDENCE_VOLUME: diffseal_diffseal_evidence
+      REVORA_DATABASE_URL: postgresql://diffseal:${REVORA_DB_PASSWORD:-${DIFFSEAL_DB_PASSWORD:-diffseal_local_dev}}@postgres:5432/diffseal
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - diffseal_work:/work_staging
+      - diffseal_evidence:/evidence
+      - diffseal_cache:/cache
+      - ./fixtures:/fixtures:ro
+
+volumes:
+  diffseal_work:
+  diffseal_evidence:
+  diffseal_cache:
