@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
-import { checkBackendHealth, getRunStatus, HandoffResult } from "../api/client";
+import { AuthUser, checkBackendHealth, getRunStatus, HandoffResult } from "../api/client";
 
 interface RepositoryViewProps {
-  token: string | null;
+  user: AuthUser | null;
   activeHandoff?: HandoffResult | null;
 }
 
-export function RepositoryView({ token, activeHandoff = null }: RepositoryViewProps) {
+export function RepositoryView({ user, activeHandoff = null }: RepositoryViewProps) {
   const [health, setHealth] = useState<{ reachable: boolean; detail: string }>({
     reachable: false,
     detail: "Checking backend connection…",
@@ -24,9 +24,9 @@ export function RepositoryView({ token, activeHandoff = null }: RepositoryViewPr
   }, [activeHandoff?.job_id, activeHandoff?.stage]);
 
   async function handleRefreshRun() {
-    if (!token || !activeHandoff) return;
+    if (!user || !activeHandoff) return;
     try {
-      const status = await getRunStatus(token, activeHandoff.job_id);
+      const status = await getRunStatus(activeHandoff.job_id);
       setLiveStage(status.stage);
       setRunError(status.error_detail);
     } catch (err) {
@@ -41,7 +41,10 @@ export function RepositoryView({ token, activeHandoff = null }: RepositoryViewPr
         Status: <strong>{health.reachable ? "Connected" : "Unavailable"}</strong> — {health.detail}
       </p>
       <p className="repo-meta">
-        Auth session: {token ? "Signed in (token present)" : "Signed out — use Sign in to authenticate runs."}
+        Auth session:{" "}
+        {user
+          ? `Signed in as ${user.email ?? user.account_id}`
+          : "Signed out — use Sign in to authenticate runs."}
       </p>
       <p className="repo-meta">
         CLI equivalent: <code>revora repair --input request.json</code>
@@ -67,7 +70,7 @@ export function RepositoryView({ token, activeHandoff = null }: RepositoryViewPr
               <strong>Error:</strong> {runError}
             </p>
           )}
-          {token && (
+          {user && (
             <div>
               <button type="button" className="ws-btn" onClick={() => void handleRefreshRun()}>
                 Refresh run status

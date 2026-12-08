@@ -50,8 +50,10 @@ class PostgresDurableStore:
                         request_json TEXT NOT NULL,
                         state_json TEXT NOT NULL,
                         cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
-                        error_detail TEXT
+                        error_detail TEXT,
+                        owner_subject TEXT
                     );
+                    ALTER TABLE jobs ADD COLUMN IF NOT EXISTS owner_subject TEXT;
                     CREATE TABLE IF NOT EXISTS outbox (
                         event_id TEXT PRIMARY KEY,
                         job_id TEXT NOT NULL,
@@ -70,15 +72,21 @@ class PostgresDurableStore:
                 )
             conn.commit()
 
-    def enqueue_job(self, request: RepairLoopRequest, *, job_id: str | None = None) -> JobRecord:
+    def enqueue_job(
+        self,
+        request: RepairLoopRequest,
+        *,
+        job_id: str | None = None,
+        owner_subject: str | None = None,
+    ) -> JobRecord:
         jid = job_id or f"job-{uuid.uuid4().hex[:12]}"
         req_json = request.model_dump_json()
         state_json = json.dumps({"stage": "queued"})
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "INSERT INTO jobs (job_id, stage, request_json, state_json) VALUES (%s, %s, %s, %s)",
-                    (jid, "queued", req_json, state_json),
+                    "INSERT INTO jobs (job_id, stage, request_json, state_json, owner_subject) VALUES (%s, %s, %s, %s, %s)",
+                    (jid, "queued", req_json, state_json, owner_subject),
                 )
                 cur.execute(
                     "INSERT INTO events_log (job_id, event_type, payload_json) VALUES (%s, %s, %s)",
@@ -101,6 +109,7 @@ class PostgresDurableStore:
             state_json=row["state_json"],
             cancel_requested=bool(row["cancel_requested"]),
             error_detail=row["error_detail"],
+            owner_subject=row.get("owner_subject"),
         )
 
     def request_cancel(self, job_id: str) -> bool:

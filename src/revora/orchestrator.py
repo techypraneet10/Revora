@@ -42,6 +42,7 @@ class JobRecord(BaseModel):
     state_json: str
     cancel_requested: bool = False
     error_detail: str | None = None
+    owner_subject: str | None = None
 
 
 class OutboxEvent(BaseModel):
@@ -85,6 +86,7 @@ class DurableStore:
                     state_json TEXT NOT NULL,
                     cancel_requested INTEGER NOT NULL DEFAULT 0,
                     error_detail TEXT,
+                    owner_subject TEXT,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
                 );
@@ -111,15 +113,26 @@ class DurableStore:
                 );
                 """
             )
+            cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            if "owner_subject" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN owner_subject TEXT")
 
-    def enqueue_job(self, request: RepairLoopRequest, *, job_id: str | None = None) -> JobRecord:
+    def enqueue_job(
+        self,
+        request: RepairLoopRequest,
+        *,
+        job_id: str | None = None,
+        owner_subject: str | None = None,
+    ) -> JobRecord:
         jid = job_id or f"job-{uuid.uuid4().hex[:12]}"
         req_json = request.model_dump_json()
         state_json = json.dumps({"stage": "queued"})
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO jobs (job_id, stage, request_json, state_json) VALUES (?, ?, ?, ?)",
-                (jid, "queued", req_json, state_json),
+                "INSERT INTO jobs (job_id, stage, request_json, state_json, owner_subject) VALUES (?, ?, ?, ?, ?)",
+                (jid, "queued", req_json, state_json, owner_subject),
             )
             conn.execute(
                 "INSERT INTO events_log (job_id, event_type, payload_json) VALUES (?, ?, ?)",
@@ -139,7 +152,17 @@ class DurableStore:
             state_json=row["state_json"],
             cancel_requested=bool(row["cancel_requested"]),
             error_detail=row["error_detail"],
+            owner_subject=row["owner_subject"] if "owner_subject" in row.keys() else None,
         )
+
+    def map_legacy_owner(self, job_id: str, owner_subject: str) -> bool:
+        """Explicitly assign an owner to an unmapped legacy job (owner_subject IS NULL)."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE jobs SET owner_subject = ? WHERE job_id = ? AND owner_subject IS NULL",
+                (owner_subject, job_id),
+            )
+        return cur.rowcount > 0
 
     def request_cancel(self, job_id: str) -> bool:
         with self._connect() as conn:

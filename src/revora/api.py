@@ -12,10 +12,17 @@ from typing import Iterator
 import uuid
 import zipfile
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response as FastAPIResponse
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from revora.auth_store import (
+    AuthError,
+    AuthStore,
+    DuplicateEmailError,
+    InvalidCredentialsError,
+    RateLimitExceededError,
+)
 from revora.baseline import (
     DockerIsolationBackend,
     IsolationBackend,
@@ -24,7 +31,12 @@ from revora.baseline import (
     classify_outcome,
     parse_junit_xml,
 )
-from revora.chat_provider import ChatProvider, DeterministicChatProvider
+from revora.chat_provider import (
+    ChatProvider,
+    ProviderConfigurationError,
+    resolve_chat_provider,
+)
+from revora.runtime_registry import get_runtime_spec
 from revora.chat_store import (
     ChatStore,
     SessionAccessError,
@@ -53,6 +65,13 @@ class ChatCreateSessionRequest(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     title: str = "New chat"
+
+
+class AuthCredentialsRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    email: str
+    password: str
 
 
 class ChatMessageRequest(BaseModel):
@@ -100,6 +119,7 @@ def create_app(
     app_version: str | None = None,
     chat_store: ChatStore | None = None,
     chat_provider: ChatProvider | None = None,
+    auth_store: AuthStore | None = None,
 ) -> FastAPI:
     """Create the Revora FastAPI backend with Repository Mode and General Chat Mode."""
     resolved_version = (
@@ -110,14 +130,22 @@ def create_app(
     )
     app = FastAPI(title="Revora Backend API", version=resolved_version)
     active_config = config or DiffSealConfig()
-    registry = token_registry or {
-        "revora-dev-token": Principal(
-            subject="local-operator", scopes=["read", "run", "cancel", "publish"]
-        ),
-        "diffseal-dev-token": Principal(
-            subject="local-operator", scopes=["read", "run", "cancel", "publish"]
-        ),
-    }
+    env_mode = (
+        os.environ.get("REVORA_ENV") or os.environ.get("DIFFSEAL_ENV") or ""
+    ).strip().lower()
+    if token_registry is not None:
+        registry = token_registry
+    elif env_mode == "production":
+        registry = {}
+    else:
+        registry = {
+            "revora-dev-token": Principal(
+                subject="local-operator", scopes=["read", "run", "cancel", "publish"]
+            ),
+            "diffseal-dev-token": Principal(
+                subject="local-operator", scopes=["read", "run", "cancel", "publish"]
+            ),
+        }
     if chat_store is not None:
         active_chat_store = chat_store
     elif isinstance(store, DurableStore):
@@ -126,7 +154,15 @@ def create_app(
         active_chat_store = ChatStore(
             Path(os.environ.get("REVORA_CHAT_DB_PATH") or ".revora-chat.db")
         )
-    active_chat_provider: ChatProvider = chat_provider or DeterministicChatProvider()
+    if auth_store is not None:
+        active_auth_store = auth_store
+    elif isinstance(store, DurableStore):
+        active_auth_store = AuthStore(store.db_path.with_name(f"{store.db_path.stem}-auth.db"))
+    else:
+        active_auth_store = AuthStore(
+            Path(os.environ.get("REVORA_AUTH_DB_PATH") or ".revora-auth.db")
+        )
+    fixed_chat_provider = chat_provider
     resolved_evidence_root = (
         evidence_root
         or Path(
@@ -136,15 +172,50 @@ def create_app(
         )
     ).resolve()
 
+    _SESSION_COOKIE_NAME = "revora_session"
+
+    def _is_secure_cookie(request: Request) -> bool:
+        if os.environ.get("REVORA_COOKIE_SECURE") == "1":
+            return True
+        if request.url.scheme == "https":
+            return True
+        return request.headers.get("x-forwarded-proto", "").lower() == "https"
+
+    def _set_session_cookie(response: FastAPIResponse, request: Request, raw_token: str) -> None:
+        response.set_cookie(
+            key=_SESSION_COOKIE_NAME,
+            value=raw_token,
+            httponly=True,
+            samesite="lax",
+            secure=_is_secure_cookie(request),
+            path="/",
+            max_age=7 * 24 * 60 * 60,
+        )
+
     def _require_scope(scope: ActionScope):
-        def _dep(authorization: str | None = Header(default=None)) -> Principal:
-            token = None
+        def _dep(
+            request: Request,
+            authorization: str | None = Header(default=None),
+        ) -> Principal:
             if authorization and authorization.lower().startswith("bearer "):
                 token = authorization[7:].strip()
-            try:
-                principal = authenticate_token(token, registry)
-            except SecurityPolicyError as exc:
-                raise HTTPException(status_code=401, detail=str(exc)) from exc
+                try:
+                    principal = authenticate_token(token, registry)
+                except SecurityPolicyError as exc:
+                    raise HTTPException(status_code=401, detail=str(exc)) from exc
+            else:
+                cookie_token = request.cookies.get(_SESSION_COOKIE_NAME)
+                session = active_auth_store.get_active_session(cookie_token)
+                if session is None:
+                    raise HTTPException(status_code=401, detail="Not authenticated")
+                if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                    csrf_header = request.headers.get("x-csrf-token")
+                    if not AuthStore.verify_csrf(session, csrf_header):
+                        raise HTTPException(status_code=403, detail="Invalid or missing CSRF token")
+                principal = Principal(
+                    subject=session.account.account_id,
+                    scopes=session.account.scopes,
+                )
             try:
                 authorize_action(principal, scope)
             except SecurityPolicyError as exc:
@@ -152,6 +223,19 @@ def create_app(
             return principal
 
         return _dep
+
+    def _require_owned_job(job_id: str, principal: Principal):
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Run {job_id} not found")
+        if job.owner_subject is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Legacy run requires explicit ownership mapping before access",
+            )
+        if job.owner_subject != principal.subject:
+            raise HTTPException(status_code=403, detail="Run belongs to another user")
+        return job
 
     def _execute_job(job_id: str) -> None:
         if isinstance(store, PostgresDurableStore):
@@ -183,13 +267,125 @@ def create_app(
     def version() -> dict[str, str]:
         return {"version": app.version}
 
+    @app.post("/auth/register", status_code=201)
+    def register_account(
+        req: AuthCredentialsRequest,
+        request: Request,
+        response: FastAPIResponse,
+    ) -> dict[str, object]:
+        try:
+            account = active_auth_store.register_account(
+                email=req.email,
+                password=req.password,
+            )
+        except DuplicateEmailError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except AuthError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        existing_cookie = request.cookies.get(_SESSION_COOKIE_NAME)
+        raw_token, session = active_auth_store.create_session(
+            account, rotate_existing_token=existing_cookie
+        )
+        _set_session_cookie(response, request, raw_token)
+        return {
+            "authenticated": True,
+            "account_id": account.account_id,
+            "email": account.email,
+            "scopes": account.scopes,
+            "csrf_token": session.csrf_token,
+        }
+
+    @app.post("/auth/login")
+    def login_account(
+        req: AuthCredentialsRequest,
+        request: Request,
+        response: FastAPIResponse,
+    ) -> dict[str, object]:
+        client_ip = request.client.host if request.client else "unknown"
+        try:
+            account = active_auth_store.authenticate_password(
+                email=req.email,
+                password=req.password,
+                client_ip=client_ip,
+            )
+        except RateLimitExceededError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail=str(exc),
+                headers={"Retry-After": str(exc.retry_after_seconds)},
+            ) from exc
+        except InvalidCredentialsError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+        existing_cookie = request.cookies.get(_SESSION_COOKIE_NAME)
+        raw_token, session = active_auth_store.create_session(
+            account, rotate_existing_token=existing_cookie
+        )
+        _set_session_cookie(response, request, raw_token)
+        return {
+            "authenticated": True,
+            "account_id": account.account_id,
+            "email": account.email,
+            "scopes": account.scopes,
+            "csrf_token": session.csrf_token,
+        }
+
+    @app.post("/auth/logout")
+    def logout_account(
+        request: Request,
+        response: FastAPIResponse,
+    ) -> dict[str, bool]:
+        cookie_token = request.cookies.get(_SESSION_COOKIE_NAME)
+        if cookie_token:
+            session = active_auth_store.get_active_session(cookie_token)
+            if session is not None:
+                csrf_header = request.headers.get("x-csrf-token")
+                if not AuthStore.verify_csrf(session, csrf_header):
+                    raise HTTPException(status_code=403, detail="Invalid or missing CSRF token")
+            active_auth_store.revoke_session(cookie_token)
+        response.delete_cookie(key=_SESSION_COOKIE_NAME, path="/")
+        return {"ok": True}
+
+    @app.get("/auth/me")
+    def current_user(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, object]:
+        if authorization and authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+            try:
+                principal = authenticate_token(token, registry)
+            except SecurityPolicyError as exc:
+                raise HTTPException(status_code=401, detail=str(exc)) from exc
+            return {
+                "authenticated": True,
+                "account_id": principal.subject,
+                "email": None,
+                "scopes": principal.scopes,
+                "csrf_token": None,
+                "auth_type": "bearer",
+            }
+        cookie_token = request.cookies.get(_SESSION_COOKIE_NAME)
+        session = active_auth_store.get_active_session(cookie_token)
+        if session is None:
+            raise HTTPException(status_code=401, detail="Not authenticated")
+        return {
+            "authenticated": True,
+            "account_id": session.account.account_id,
+            "email": session.account.email,
+            "scopes": session.account.scopes,
+            "csrf_token": session.csrf_token,
+            "auth_type": "cookie",
+        }
+
     @app.post("/runs", status_code=202)
     def submit_run(
         req: RepairLoopRequest,
         background_tasks: BackgroundTasks,
-        _principal: Principal = Depends(_require_scope("run")),
+        principal: Principal = Depends(_require_scope("run")),
     ) -> dict[str, str]:
-        job = store.enqueue_job(req)
+        job = store.enqueue_job(req, owner_subject=principal.subject)
         ext_worker = os.environ.get("REVORA_EXTERNAL_WORKER") or os.environ.get(
             "DIFFSEAL_EXTERNAL_WORKER"
         )
@@ -206,11 +402,9 @@ def create_app(
     @app.get("/runs/{job_id}")
     def get_run(
         job_id: str,
-        _principal: Principal = Depends(_require_scope("read")),
+        principal: Principal = Depends(_require_scope("read")),
     ) -> dict[str, object]:
-        job = store.get_job(job_id)
-        if job is None:
-            raise HTTPException(status_code=404, detail=f"Run {job_id} not found")
+        job = _require_owned_job(job_id, principal)
         return {
             "job_id": job.job_id,
             "stage": job.stage,
@@ -221,10 +415,9 @@ def create_app(
     @app.post("/runs/{job_id}/cancel")
     def cancel_run(
         job_id: str,
-        _principal: Principal = Depends(_require_scope("cancel")),
+        principal: Principal = Depends(_require_scope("cancel")),
     ) -> dict[str, object]:
-        if store.get_job(job_id) is None:
-            raise HTTPException(status_code=404, detail=f"Run {job_id} not found")
+        _require_owned_job(job_id, principal)
         store.request_cancel(job_id)
         return {"job_id": job_id, "cancel_requested": True}
 
@@ -234,10 +427,9 @@ def create_app(
         request: Request,
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
         after_seq: int = 0,
-        _principal: Principal = Depends(_require_scope("read")),
+        principal: Principal = Depends(_require_scope("read")),
     ) -> StreamingResponse:
-        if store.get_job(job_id) is None:
-            raise HTTPException(status_code=404, detail=f"Run {job_id} not found")
+        _require_owned_job(job_id, principal)
 
         cursor = after_seq
         if last_event_id is not None:
@@ -256,11 +448,9 @@ def create_app(
     @app.get("/runs/{job_id}/diff")
     def get_diff(
         job_id: str,
-        _principal: Principal = Depends(_require_scope("read")),
+        principal: Principal = Depends(_require_scope("read")),
     ) -> dict[str, object]:
-        job = store.get_job(job_id)
-        if job is None:
-            raise HTTPException(status_code=404, detail=f"Run {job_id} not found")
+        job = _require_owned_job(job_id, principal)
         state = json.loads(job.state_json)
         repair = state.get("repair") or {}
         return {
@@ -272,11 +462,9 @@ def create_app(
     @app.get("/runs/{job_id}/evidence")
     def get_evidence(
         job_id: str,
-        _principal: Principal = Depends(_require_scope("read")),
+        principal: Principal = Depends(_require_scope("read")),
     ) -> dict[str, object]:
-        job = store.get_job(job_id)
-        if job is None:
-            raise HTTPException(status_code=404, detail=f"Run {job_id} not found")
+        job = _require_owned_job(job_id, principal)
         state = json.loads(job.state_json)
         return {
             "job_id": job.job_id,
@@ -341,6 +529,7 @@ def create_app(
             raise _map_chat_error(exc) from exc
 
         current_files: dict[str, str] | None = None
+        current_language: str | None = None
         parent_version_id: str | None = None
         if req.base_version_id:
             try:
@@ -352,19 +541,26 @@ def create_app(
             except (SessionNotFoundError, SessionAccessError) as exc:
                 raise _map_chat_error(exc) from exc
             current_files = dict(base_ver.files)
+            current_language = base_ver.language
             parent_version_id = base_ver.version_id
         elif session_detail.versions:
             latest = session_detail.versions[-1]
             current_files = dict(latest.files)
+            current_language = latest.language
             parent_version_id = latest.version_id
 
         history = [{"role": m.role, "content": m.content} for m in session_detail.messages]
-        turn = active_chat_provider.generate_turn(
-            prompt=req.prompt,
-            attachments=req.attachments,
-            current_files=current_files,
-            history=history,
-        )
+        try:
+            active_chat_provider = fixed_chat_provider or resolve_chat_provider()
+            turn = active_chat_provider.generate_turn(
+                prompt=req.prompt,
+                attachments=req.attachments,
+                current_files=current_files,
+                history=history,
+                current_language=current_language,
+            )
+        except ProviderConfigurationError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         created_version = None
         if turn.files is not None:
@@ -375,6 +571,8 @@ def create_app(
                     files=turn.files,
                     summary=turn.version_summary or "Generated workspace update",
                     parent_version_id=parent_version_id,
+                    language=turn.language,
+                    run_command=turn.run_command,
                 )
             except WorkspaceValidationError as exc:
                 raise _map_chat_error(exc) from exc
@@ -479,13 +677,39 @@ def create_app(
         except (SessionNotFoundError, SessionAccessError) as exc:
             raise _map_chat_error(exc) from exc
 
-        active_backend = backend or DockerIsolationBackend(active_config.runtime_image)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        runtime_spec = get_runtime_spec(
+            ver.language, python_image=active_config.runtime_image
+        )
+        if not runtime_spec.configured:
+            detail_msg = (
+                f"{runtime_spec.notes} Run locally: {ver.run_command}"
+                if ver.run_command
+                else runtime_spec.notes
+            )
+            verification = VersionVerification(
+                status="unverified",
+                checks_performed=[f"runtime_lookup:{ver.language}"],
+                outcome="runtime_unconfigured",
+                detail=detail_msg,
+                verified_at=now_iso,
+            )
+            updated = active_chat_store.record_verification(
+                session_id=session_id,
+                version_id=version_id,
+                owner_subject=principal.subject,
+                verification=verification,
+            )
+            return updated.model_dump()
+
+        active_backend = backend or DockerIsolationBackend(
+            runtime_spec.image or active_config.runtime_image
+        )
         ev_dir = resolved_evidence_root / "chat-verify" / version_id
         ev_dir.mkdir(parents=True, exist_ok=True)
         has_tests_dir = any(p.startswith("tests/") for p in ver.files)
         pytest_args = ["tests", "-q"] if has_tests_dir else ["-q"]
         checks_performed = [f"isolated_pytest:{' '.join(pytest_args)}"]
-        now_iso = datetime.now(timezone.utc).isoformat()
 
         with tempfile.TemporaryDirectory(prefix=f"revora-chat-verify-{version_id}-") as tmp_dir:
             ws_dir = Path(tmp_dir)
@@ -619,7 +843,7 @@ def create_app(
             repo_path=req.repo_path,
             target_ref=req.target_ref,
         )
-        job = store.enqueue_job(repair_req)
+        job = store.enqueue_job(repair_req, owner_subject=principal.subject)
         ext_worker = os.environ.get("REVORA_EXTERNAL_WORKER") or os.environ.get(
             "DIFFSEAL_EXTERNAL_WORKER"
         )

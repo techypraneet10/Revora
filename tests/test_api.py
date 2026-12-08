@@ -155,7 +155,8 @@ def test_api_cancellation_stops_queued_job(tmp_path: Path):
             title="calculate_total double-counts discount_pct",
             description="calculate_total applies discount_pct twice",
             repo_path=str(repo),
-        )
+        ),
+        owner_subject="local-operator",
     )
     cancel_res = client.post(f"/runs/{job.job_id}/cancel", headers=headers)
     assert cancel_res.status_code == 200

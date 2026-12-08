@@ -85,6 +85,8 @@ class WorkspaceVersion(BaseModel):
     session_id: str
     version_number: int
     parent_version_id: str | None = None
+    language: str = "python"
+    run_command: str = ""
     summary: str
     created_at: str
     manifest: list[FileManifestEntry] = Field(default_factory=list)
@@ -266,6 +268,8 @@ class ChatStore:
                     session_id TEXT NOT NULL,
                     version_number INTEGER NOT NULL,
                     parent_version_id TEXT,
+                    language TEXT NOT NULL DEFAULT 'python',
+                    run_command TEXT NOT NULL DEFAULT '',
                     summary TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     manifest_json TEXT NOT NULL,
@@ -276,6 +280,18 @@ class ChatStore:
                 );
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(workspace_versions)").fetchall()
+            }
+            if "language" not in cols:
+                conn.execute(
+                    "ALTER TABLE workspace_versions ADD COLUMN language TEXT NOT NULL DEFAULT 'python'"
+                )
+            if "run_command" not in cols:
+                conn.execute(
+                    "ALTER TABLE workspace_versions ADD COLUMN run_command TEXT NOT NULL DEFAULT ''"
+                )
 
     def create_session(
         self,
@@ -364,6 +380,8 @@ class ChatStore:
             session_id=row["session_id"],
             version_number=int(row["version_number"]),
             parent_version_id=row["parent_version_id"],
+            language=row["language"] if "language" in row.keys() and row["language"] else "python",
+            run_command=row["run_command"] if "run_command" in row.keys() and row["run_command"] else "",
             summary=row["summary"],
             created_at=row["created_at"],
             manifest=[
@@ -474,6 +492,8 @@ class ChatStore:
         files: dict[str, str],
         summary: str,
         parent_version_id: str | None = None,
+        language: str = "python",
+        run_command: str = "",
         max_files: int = MAX_WORKSPACE_FILES,
         max_file_bytes: int = MAX_FILE_BYTES,
         max_total_bytes: int = MAX_TOTAL_BYTES,
@@ -513,15 +533,17 @@ class ChatStore:
                 """
                 INSERT INTO workspace_versions (
                     version_id, session_id, version_number, parent_version_id,
-                    summary, created_at, manifest_json, files_json, diff_json,
+                    language, run_command, summary, created_at, manifest_json, files_json, diff_json,
                     verification_status, verification_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'generated', NULL)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'generated', NULL)
                 """,
                 (
                     vid,
                     session_id,
                     version_number,
                     parent_version_id,
+                    language.strip().lower() or "python",
+                    run_command.strip(),
                     summary,
                     now,
                     json.dumps([entry.model_dump() for entry in manifest]),
@@ -539,6 +561,8 @@ class ChatStore:
             session_id=session_id,
             version_number=version_number,
             parent_version_id=parent_version_id,
+            language=language.strip().lower() or "python",
+            run_command=run_command.strip(),
             summary=summary,
             created_at=now,
             manifest=manifest,

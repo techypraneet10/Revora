@@ -32,12 +32,23 @@ export function WorkspacePanel({
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("preview");
   const filePaths = selectedVersion.manifest.map((m) => m.path);
   const [selectedFile, setSelectedFile] = useState<string>(() => filePaths[0] ?? "");
+  const [copiedFile, setCopiedFile] = useState(false);
 
   useEffect(() => {
     if (!filePaths.includes(selectedFile)) {
       setSelectedFile(filePaths[0] ?? "");
     }
+    setCopiedFile(false);
   }, [selectedVersion.version_id, filePaths, selectedFile]);
+
+  function handleCopyCode() {
+    if (!selectedFile) return;
+    const text = selectedVersion.files[selectedFile] ?? "";
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopiedFile(true);
+      setTimeout(() => setCopiedFile(false), 1500);
+    });
+  }
 
   const isVerifying = verifyingVersionId === selectedVersion.version_id;
   const statusLabel = STATUS_LABELS[selectedVersion.verification_status];
@@ -48,6 +59,9 @@ export function WorkspacePanel({
         <div>
           <div className="workspace-panel-title">
             Workspace v{selectedVersion.version_number}
+            <span className="status-badge" data-testid="version-language-badge">
+              {selectedVersion.language}
+            </span>
             <span
               className={`status-badge status-${selectedVersion.verification_status}`}
               data-testid="version-status-badge"
@@ -60,6 +74,7 @@ export function WorkspacePanel({
             {selectedVersion.parent_version_id
               ? ` · parent ${selectedVersion.parent_version_id}`
               : " · initial version"}
+            {selectedVersion.run_command ? ` · run: ${selectedVersion.run_command}` : ""}
           </div>
         </div>
 
@@ -154,7 +169,14 @@ export function WorkspacePanel({
             ))}
           </div>
           <div className="file-code-pane">
-            <div className="file-code-header">{selectedFile || "Select a file"}</div>
+            <div className="file-code-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span>{selectedFile || "Select a file"}</span>
+              {selectedFile && (
+                <button type="button" className="inline-version-link" onClick={handleCopyCode}>
+                  {copiedFile ? "Copied" : "Copy code"}
+                </button>
+              )}
+            </div>
             <pre className="code-pre">
               <code>{selectedFile ? selectedVersion.files[selectedFile] ?? "" : ""}</code>
             </pre>

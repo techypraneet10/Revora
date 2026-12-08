@@ -4,6 +4,14 @@ export interface ConversationSummary {
   preview?: string;
 }
 
+export interface AuthUser {
+  authenticated: boolean;
+  account_id: string;
+  email: string | null;
+  scopes: string[];
+  csrf_token: string | null;
+}
+
 export interface FileManifestEntry {
   path: string;
   sha256: string;
@@ -42,6 +50,8 @@ export interface WorkspaceVersion {
   session_id: string;
   version_number: number;
   parent_version_id: string | null;
+  language: string;
+  run_command: string;
   summary: string;
   created_at: string;
   manifest: FileManifestEntry[];
@@ -95,9 +105,39 @@ export const PREVIEW_CONVERSATIONS: ConversationSummary[] = [
   { id: "conv-3", title: "Discount double-counting", preview: "Review calculate_total() discount logic." },
 ];
 
+let activeCsrfToken: string | null = null;
+
+function jsonMutationHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (activeCsrfToken) {
+    headers["X-CSRF-Token"] = activeCsrfToken;
+  }
+  return headers;
+}
+
+function csrfOnlyHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (activeCsrfToken) {
+    headers["X-CSRF-Token"] = activeCsrfToken;
+  }
+  return headers;
+}
+
+async function extractErrorDetail(res: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await res.json()) as { detail?: string };
+    if (body.detail) return body.detail;
+  } catch {
+    // ignore non-JSON error
+  }
+  return fallback;
+}
+
 export async function checkBackendHealth(): Promise<{ reachable: boolean; detail: string }> {
   try {
-    const res = await fetch("/api/health");
+    const res = await fetch("/api/health", { credentials: "include" });
     if (!res.ok) {
       return { reachable: false, detail: `Backend returned HTTP ${res.status}` };
     }
@@ -111,78 +151,96 @@ export async function checkBackendHealth(): Promise<{ reachable: boolean; detail
   }
 }
 
-export interface TokenVerifyResult {
-  valid: boolean;
-  error?: string;
-}
-
-export async function verifyBearerToken(token: string): Promise<TokenVerifyResult> {
+export async function fetchCurrentUser(): Promise<AuthUser | null> {
   try {
-    const res = await fetch("/api/runs/__auth_check__", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (res.status === 401 || res.status === 403) {
-      return { valid: false, error: `Invalid bearer token (HTTP ${res.status}).` };
+    const res = await fetch("/api/auth/me", { credentials: "include" });
+    if (!res.ok) {
+      activeCsrfToken = null;
+      return null;
     }
-    if (res.status === 200 || res.status === 404) {
-      return { valid: true };
-    }
-    if (res.status >= 500) {
-      return { valid: false, error: `Backend unavailable to validate token (HTTP ${res.status}).` };
-    }
-    return { valid: false, error: `Unexpected auth check response (HTTP ${res.status}).` };
+    const user = (await res.json()) as AuthUser;
+    activeCsrfToken = user.csrf_token ?? null;
+    return user;
   } catch {
-    return { valid: false, error: "Backend API unreachable to validate token." };
+    activeCsrfToken = null;
+    return null;
   }
 }
 
-function authHeaders(token: string): Record<string, string> {
-  return {
-    Authorization: `Bearer ${token}`,
-    "Content-Type": "application/json",
-  };
-}
-
-export async function listChatSessions(token: string): Promise<ChatSessionSummary[]> {
-  const res = await fetch("/api/chat/sessions", {
-    headers: { Authorization: `Bearer ${token}` },
+export async function loginAccount(email: string, password: string): Promise<AuthUser> {
+  const res = await fetch("/api/auth/login", {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
   });
   if (!res.ok) {
-    throw new Error(`Failed to list chat sessions (HTTP ${res.status}).`);
+    throw new Error(await extractErrorDetail(res, `Sign in failed (HTTP ${res.status}).`));
+  }
+  const user = (await res.json()) as AuthUser;
+  activeCsrfToken = user.csrf_token ?? null;
+  return user;
+}
+
+export async function registerAccount(email: string, password: string): Promise<AuthUser> {
+  const res = await fetch("/api/auth/register", {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res, `Registration failed (HTTP ${res.status}).`));
+  }
+  const user = (await res.json()) as AuthUser;
+  activeCsrfToken = user.csrf_token ?? null;
+  return user;
+}
+
+export async function logoutAccount(): Promise<void> {
+  const res = await fetch("/api/auth/logout", {
+    method: "POST",
+    credentials: "include",
+    headers: csrfOnlyHeaders(),
+  });
+  activeCsrfToken = null;
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res, `Sign out failed (HTTP ${res.status}).`));
+  }
+}
+
+export async function listChatSessions(): Promise<ChatSessionSummary[]> {
+  const res = await fetch("/api/chat/sessions", { credentials: "include" });
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res, `Failed to list chat sessions (HTTP ${res.status}).`));
   }
   return (await res.json()) as ChatSessionSummary[];
 }
 
-export async function createChatSession(
-  token: string,
-  title = "New chat",
-): Promise<ChatSessionSummary> {
+export async function createChatSession(title = "New chat"): Promise<ChatSessionSummary> {
   const res = await fetch("/api/chat/sessions", {
     method: "POST",
-    headers: authHeaders(token),
+    credentials: "include",
+    headers: jsonMutationHeaders(),
     body: JSON.stringify({ title }),
   });
   if (!res.ok) {
-    throw new Error(`Failed to create chat session (HTTP ${res.status}).`);
+    throw new Error(await extractErrorDetail(res, `Failed to create chat session (HTTP ${res.status}).`));
   }
   return (await res.json()) as ChatSessionSummary;
 }
 
-export async function getChatSession(
-  token: string,
-  sessionId: string,
-): Promise<ChatSessionDetail> {
+export async function getChatSession(sessionId: string): Promise<ChatSessionDetail> {
   const res = await fetch(`/api/chat/sessions/${encodeURIComponent(sessionId)}`, {
-    headers: { Authorization: `Bearer ${token}` },
+    credentials: "include",
   });
   if (!res.ok) {
-    throw new Error(`Failed to load chat session (HTTP ${res.status}).`);
+    throw new Error(await extractErrorDetail(res, `Failed to load chat session (HTTP ${res.status}).`));
   }
   return (await res.json()) as ChatSessionDetail;
 }
 
 export async function streamChatMessage(
-  token: string,
   sessionId: string,
   prompt: string,
   attachments: string[],
@@ -197,7 +255,8 @@ export async function streamChatMessage(
     `/api/chat/sessions/${encodeURIComponent(sessionId)}/messages/stream`,
     {
       method: "POST",
-      headers: authHeaders(token),
+      credentials: "include",
+      headers: jsonMutationHeaders(),
       body: JSON.stringify({
         prompt,
         attachments,
@@ -206,14 +265,7 @@ export async function streamChatMessage(
     },
   );
   if (!res.ok) {
-    let detail = `Chat request failed (HTTP ${res.status}).`;
-    try {
-      const errBody = (await res.json()) as { detail?: string };
-      if (errBody.detail) detail = errBody.detail;
-    } catch {
-      // keep generic detail
-    }
-    throw new Error(detail);
+    throw new Error(await extractErrorDetail(res, `Chat request failed (HTTP ${res.status}).`));
   }
   if (!res.body) {
     throw new Error("Streaming response body missing.");
@@ -267,7 +319,6 @@ export async function streamChatMessage(
 }
 
 export async function verifyWorkspaceVersion(
-  token: string,
   sessionId: string,
   versionId: string,
 ): Promise<WorkspaceVersion> {
@@ -275,29 +326,27 @@ export async function verifyWorkspaceVersion(
     `/api/chat/sessions/${encodeURIComponent(sessionId)}/versions/${encodeURIComponent(versionId)}/verify`,
     {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
+      credentials: "include",
+      headers: csrfOnlyHeaders(),
     },
   );
   if (!res.ok) {
-    throw new Error(`Verification request failed (HTTP ${res.status}).`);
+    throw new Error(await extractErrorDetail(res, `Verification request failed (HTTP ${res.status}).`));
   }
   return (await res.json()) as WorkspaceVersion;
 }
 
 export async function downloadWorkspaceZip(
-  token: string,
   sessionId: string,
   versionId: string,
   versionNumber: number,
 ): Promise<void> {
   const res = await fetch(
     `/api/chat/sessions/${encodeURIComponent(sessionId)}/versions/${encodeURIComponent(versionId)}/zip`,
-    {
-      headers: { Authorization: `Bearer ${token}` },
-    },
+    { credentials: "include" },
   );
   if (!res.ok) {
-    throw new Error(`ZIP export failed (HTTP ${res.status}).`);
+    throw new Error(await extractErrorDetail(res, `ZIP export failed (HTTP ${res.status}).`));
   }
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
@@ -311,7 +360,6 @@ export async function downloadWorkspaceZip(
 }
 
 export async function handoffToRepository(
-  token: string,
   sessionId: string,
   payload: {
     repo_path: string;
@@ -325,32 +373,25 @@ export async function handoffToRepository(
     `/api/chat/sessions/${encodeURIComponent(sessionId)}/handoff`,
     {
       method: "POST",
-      headers: authHeaders(token),
+      credentials: "include",
+      headers: jsonMutationHeaders(),
       body: JSON.stringify(payload),
     },
   );
   if (!res.ok) {
-    let detail = `Handoff failed (HTTP ${res.status}).`;
-    try {
-      const errBody = (await res.json()) as { detail?: string };
-      if (errBody.detail) detail = errBody.detail;
-    } catch {
-      // keep generic detail
-    }
-    throw new Error(detail);
+    throw new Error(await extractErrorDetail(res, `Handoff failed (HTTP ${res.status}).`));
   }
   return (await res.json()) as HandoffResult;
 }
 
 export async function getRunStatus(
-  token: string,
   jobId: string,
 ): Promise<{ job_id: string; stage: string; error_detail: string | null }> {
   const res = await fetch(`/api/runs/${encodeURIComponent(jobId)}`, {
-    headers: { Authorization: `Bearer ${token}` },
+    credentials: "include",
   });
   if (!res.ok) {
-    throw new Error(`Failed to fetch run status (HTTP ${res.status}).`);
+    throw new Error(await extractErrorDetail(res, `Failed to fetch run status (HTTP ${res.status}).`));
   }
   return (await res.json()) as { job_id: string; stage: string; error_detail: string | null };
 }

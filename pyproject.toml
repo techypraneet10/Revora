@@ -17,6 +17,7 @@ dependencies = [
     "langgraph-checkpoint-postgres>=3.0",
     "psycopg[binary]>=3.2",
     "psycopg-pool>=3.2",
+    "argon2-cffi>=23.1",
 ]
 
 [project.scripts]

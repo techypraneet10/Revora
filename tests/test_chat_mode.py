@@ -6,10 +6,17 @@ from pathlib import Path
 import zipfile
 
 from fastapi.testclient import TestClient
+import httpx
+import pytest
 
 from revora.api import create_app
-from revora.baseline import ExecutionOutput, RuntimeUnavailableError
-from revora.chat_provider import ChatTurnResult, DeterministicChatProvider
+from revora.baseline import DockerIsolationBackend, ExecutionOutput, RuntimeUnavailableError
+from revora.chat_provider import (
+    ChatTurnResult,
+    DeterministicChatProvider,
+    LLMChatProvider,
+    ProviderConfigurationError,
+)
 from revora.chat_store import (
     MAX_FILE_BYTES,
     ChatStore,
@@ -295,7 +302,7 @@ def test_cross_user_access_rejected(tmp_path: Path) -> None:
 
 def test_unsafe_generated_paths_and_limits_rejected(tmp_path: Path) -> None:
     class _UnsafeProvider(DeterministicChatProvider):
-        def generate_turn(self, *, prompt, attachments, current_files, history):
+        def generate_turn(self, *, prompt, attachments, current_files, history, **_kwargs):
             return ChatTurnResult(
                 provider_name="unsafe-test",
                 model_name="unsafe-v1",
@@ -381,3 +388,220 @@ def test_unconfirmed_handoff_creates_no_run_and_confirmed_creates_run(
     assert confirmed.status_code == 202
     job_id = confirmed.json()["job_id"]
     assert store.get_job(job_id) is not None
+
+
+def test_llm_provider_mock_transport_and_missing_key_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # 1. Missing credentials when REVORA_CHAT_PROVIDER=llm returns 503 configuration message
+    monkeypatch.setenv("REVORA_CHAT_PROVIDER", "llm")
+    monkeypatch.delenv("REVORA_MODEL_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    client, _ = _make_client(tmp_path)
+    headers = {"Authorization": "Bearer alice-token"}
+    session_id = client.post("/chat/sessions", json={}, headers=headers).json()["session_id"]
+
+    unconfigured = client.post(
+        f"/chat/sessions/{session_id}/messages/stream",
+        json={"prompt": "Write a Go hello world"},
+        headers=headers,
+    )
+    assert unconfigured.status_code == 503
+    assert "REVORA_MODEL_API_KEY" in unconfigured.json()["detail"]
+
+    # 2. MockTransport tests real JSON payload, response parsing, and secret redaction
+    captured: list[dict[str, object]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == "Bearer sk-test-secret-key"
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "language": "javascript",
+                                    "explanation": "Counts word frequencies.",
+                                    "run_command": "node word_freq.js",
+                                    "examples": [
+                                        {"input": "a b a", "expected_output": '{"a":2,"b":1}'}
+                                    ],
+                                    "files": {
+                                        "word_freq.js": "console.log('ok');\n"
+                                    },
+                                    "version_summary": "JS word frequency",
+                                    "suggested_title": "JS word frequency",
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    llm = LLMChatProvider(
+        api_key="sk-test-secret-key",
+        base_url="https://mock.llm.local/v1",
+        model_name="mock-model-1",
+        transport=httpx.MockTransport(_handler),
+    )
+    llm_client, _ = _make_client(tmp_path, chat_provider=llm)
+    s2 = llm_client.post("/chat/sessions", json={}, headers=headers).json()["session_id"]
+    res = llm_client.post(
+        f"/chat/sessions/{s2}/messages/stream",
+        json={"prompt": "Write a JavaScript word-frequency counter"},
+        headers=headers,
+    )
+    assert res.status_code == 200
+    events = _parse_sse(res.text)
+    ver = next(p for ev, p in events if ev == "version")
+    assert ver["language"] == "javascript"
+    assert ver["run_command"] == "node word_freq.js"
+    assert "word_freq.js" in ver["files"]
+    assert len(captured) == 1
+
+    # Verify HTTP error redacts the server API key
+    def _err_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text="Bad key sk-test-secret-key")
+
+    bad_llm = LLMChatProvider(
+        api_key="sk-test-secret-key",
+        transport=httpx.MockTransport(_err_handler),
+    )
+    with pytest.raises(ProviderConfigurationError) as exc_info:
+        bad_llm.generate_turn(
+            prompt="hello",
+            attachments=[],
+            current_files=None,
+            history=[],
+        )
+    assert "sk-test-secret-key" not in str(exc_info.value)
+
+
+def test_multilanguage_palindrome_and_js_word_frequency_with_real_docker(
+    tmp_path: Path,
+) -> None:
+    backend = DockerIsolationBackend("diffseal-runner:py312")
+    try:
+        backend.resolve_runtime_identity()
+    except RuntimeUnavailableError:
+        pytest.skip("Docker diffseal-runner:py312 unavailable")
+
+    client, _ = _make_client(tmp_path, backend=backend)
+    headers = {"Authorization": "Bearer alice-token"}
+    session_id = client.post("/chat/sessions", json={}, headers=headers).json()["session_id"]
+
+    # 1. Python palindrome checker
+    r1 = client.post(
+        f"/chat/sessions/{session_id}/messages/stream",
+        json={"prompt": "Give me the full Python code for a palindrome checker"},
+        headers=headers,
+    )
+    assert r1.status_code == 200
+    v1 = next(p for ev, p in _parse_sse(r1.text) if ev == "version")
+    assert v1["language"] == "python"
+    assert "palindrome.py" in v1["files"]
+
+    # Verify v1 in real DockerIsolationBackend
+    v1_ver = client.post(
+        f"/chat/sessions/{session_id}/versions/{v1['version_id']}/verify",
+        headers=headers,
+    ).json()
+    assert v1_ver["verification_status"] == "passed"
+    assert v1_ver["verification"]["exit_code"] == 0
+
+    # Independently authored palindrome & non-palindrome check against v1 inside Docker
+    ws_v1 = tmp_path / "indep_v1"
+    ev_v1 = tmp_path / "indep_v1_ev"
+    ws_v1.mkdir()
+    ev_v1.mkdir()
+    (ws_v1 / "palindrome.py").write_text(v1["files"]["palindrome.py"], encoding="utf-8")
+    (ws_v1 / "test_independent.py").write_text(
+        "from palindrome import is_palindrome\n"
+        "def test_indep():\n"
+        "    assert is_palindrome('madam') is True\n"
+        "    assert is_palindrome('level') is True\n"
+        "    assert is_palindrome('hello') is False\n"
+        "    assert is_palindrome('Race Car') is False\n",
+        encoding="utf-8",
+    )
+    out1 = backend.run_pytest(
+        workspace_dir=ws_v1, evidence_dir=ev_v1, pytest_args=["test_independent.py"], timeout_seconds=30
+    )
+    assert out1.exit_code == 0
+
+    # 2. Translate to Java -> preserves v1 Python, v2 Java is unconfigured -> Unverified
+    r2 = client.post(
+        f"/chat/sessions/{session_id}/messages/stream",
+        json={"prompt": "Write the same program in Java", "base_version_id": v1["version_id"]},
+        headers=headers,
+    )
+    assert r2.status_code == 200
+    v2 = next(p for ev, p in _parse_sse(r2.text) if ev == "version")
+    assert v2["language"] == "java"
+    assert "Main.java" in v2["files"]
+    v2_ver = client.post(
+        f"/chat/sessions/{session_id}/versions/{v2['version_id']}/verify",
+        headers=headers,
+    ).json()
+    assert v2_ver["verification_status"] == "unverified"
+    assert v2_ver["verification"]["outcome"] == "runtime_unconfigured"
+    assert "javac Main.java" in v2_ver["verification"]["detail"]
+
+    # 3. Follow-up on v1: ignore spaces and case (language carried over as Python)
+    r3 = client.post(
+        f"/chat/sessions/{session_id}/messages/stream",
+        json={"prompt": "Make it ignore spaces and case", "base_version_id": v1["version_id"]},
+        headers=headers,
+    )
+    assert r3.status_code == 200
+    v3 = next(p for ev, p in _parse_sse(r3.text) if ev == "version")
+    assert v3["language"] == "python"
+    assert v3["verification_status"] == "generated"
+    v3_ver = client.post(
+        f"/chat/sessions/{session_id}/versions/{v3['version_id']}/verify",
+        headers=headers,
+    ).json()
+    assert v3_ver["verification_status"] == "passed"
+
+    # Independently authored space/case cases against v3 inside Docker
+    ws_v3 = tmp_path / "indep_v3"
+    ev_v3 = tmp_path / "indep_v3_ev"
+    ws_v3.mkdir()
+    ev_v3.mkdir()
+    (ws_v3 / "palindrome.py").write_text(v3["files"]["palindrome.py"], encoding="utf-8")
+    (ws_v3 / "test_independent.py").write_text(
+        "from palindrome import is_palindrome\n"
+        "def test_indep_spaces_case():\n"
+        "    assert is_palindrome('A man a plan a canal Panama') is True\n"
+        "    assert is_palindrome('Race Car') is True\n"
+        "    assert is_palindrome('Not a Palindrome') is False\n",
+        encoding="utf-8",
+    )
+    out3 = backend.run_pytest(
+        workspace_dir=ws_v3, evidence_dir=ev_v3, pytest_args=["test_independent.py"], timeout_seconds=30
+    )
+    assert out3.exit_code == 0
+
+    # 4. General coding request: JavaScript word-frequency counter
+    s_js = client.post("/chat/sessions", json={}, headers=headers).json()["session_id"]
+    r_js = client.post(
+        f"/chat/sessions/{s_js}/messages/stream",
+        json={"prompt": "Write a JavaScript word-frequency counter"},
+        headers=headers,
+    )
+    assert r_js.status_code == 200
+    v_js = next(p for ev, p in _parse_sse(r_js.text) if ev == "version")
+    assert v_js["language"] == "javascript"
+    assert "word_frequency.js" in v_js["files"]
+    v_js_ver = client.post(
+        f"/chat/sessions/{s_js}/versions/{v_js['version_id']}/verify",
+        headers=headers,
+    ).json()
+    assert v_js_ver["verification_status"] == "unverified"
+    assert v_js_ver["verification"]["outcome"] == "runtime_unconfigured"

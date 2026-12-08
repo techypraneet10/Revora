@@ -7,7 +7,7 @@ Revora is a local-first, verification-driven automated bug-repair tool that diag
 
 ## Purpose
 
-DiffSeal takes a revision-pinned local repository and a failing reproduction or issue description, reproduces the defect in an isolated environment, synthesizes a minimal repair patch using a configured model provider, verifies the patch against the reproduction and regression tests, and exports a reviewable diff/patch artifact.
+Revora takes a revision-pinned local repository and a failing reproduction or issue description, reproduces the defect in an isolated environment, synthesizes a minimal repair patch using a configured model provider, verifies the patch against the reproduction and regression tests, and exports a reviewable diff/patch artifact.
 
 ## Scope
 
@@ -23,12 +23,12 @@ DiffSeal takes a revision-pinned local repository and a failing reproduction or 
 
 ## Explicit Non-Goals
 
-DiffSeal explicitly does **not** support or aim to provide:
-1. **Automatic merge**: DiffSeal never automatically merges, pushes, or lands patches into any branch without explicit human authorization.
+Revora explicitly does **not** support or aim to provide:
+1. **Automatic merge**: Revora never automatically merges, pushes, or lands patches into any branch without explicit human authorization.
 2. **Unrestricted shell**: Model-driven repair and verification never receive unrestricted host shell access.
-3. **Arbitrary production access**: DiffSeal does not connect to or mutate production systems, live databases, or external services during repair runs.
+3. **Arbitrary production access**: Revora does not connect to or mutate production systems, live databases, or external services during repair runs.
 4. **Guaranteed correctness**: Automated patches are verified against available tests and reproductions, which cannot prove total semantic correctness.
-5. **Foundation-model training**: DiffSeal consumes model APIs for inference only and does not train, fine-tune, or distill foundation models.
+5. **Foundation-model training**: Revora consumes model APIs for inference only and does not train, fine-tune, or distill foundation models.
 
 ## Phase 02 Git Ingestion (`diffseal ingest`)
 

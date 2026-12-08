@@ -1,24 +1,34 @@
 import { ChangeEvent, FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import {
+  AuthUser,
   ChatSessionDetail,
   ChatSessionSummary,
   createChatSession,
   downloadWorkspaceZip,
+  fetchCurrentUser,
   getChatSession,
   handoffToRepository,
   HandoffResult,
   listChatSessions,
+  logoutAccount,
   PREVIEW_CONVERSATIONS,
   streamChatMessage,
-  verifyBearerToken,
   verifyWorkspaceVersion,
   WorkspaceVersion,
 } from "./api/client";
+import { AuthPage } from "./components/AuthPage";
 import { RepositoryView } from "./components/RepositoryView";
 import { RevoraWordmark } from "./components/RevoraWordmark";
 import { WorkspacePanel } from "./components/WorkspacePanel";
 
-type ActiveRoute = "chat" | "repository";
+type ActiveRoute = "chat" | "repository" | "login" | "register";
+
+function routeFromPath(pathname: string): ActiveRoute {
+  if (pathname.startsWith("/repository")) return "repository";
+  if (pathname.startsWith("/login")) return "login";
+  if (pathname.startsWith("/register")) return "register";
+  return "chat";
+}
 
 const QUICK_ACTIONS = [
   {
@@ -39,16 +49,14 @@ const QUICK_ACTIONS = [
 ] as const;
 
 export function App() {
-  const [route, setRoute] = useState<ActiveRoute>(() =>
+  const [route, setRoute] = useState<ActiveRoute>(() => routeFromPath(window.location.pathname));
+  const [intendedRoute, setIntendedRoute] = useState<"chat" | "repository">(() =>
     window.location.pathname.startsWith("/repository") ? "repository" : "chat",
   );
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
-  const [token, setToken] = useState<string | null>(null);
-  const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [tokenDraft, setTokenDraft] = useState("");
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [authChecking, setAuthChecking] = useState(false);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
 
   const [sessions, setSessions] = useState<ChatSessionSummary[]>([]);
   const [activeSession, setActiveSession] = useState<ChatSessionDetail | null>(null);
@@ -74,22 +82,46 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (!token) {
+    void fetchCurrentUser().then((current) => {
+      setUser(current);
+      setAuthChecked(true);
+    });
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setRoute(routeFromPath(window.location.pathname));
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
+    if (!user) {
       setSessions([]);
       setActiveSession(null);
       setSelectedVersionId(null);
       return;
     }
-    void listChatSessions(token)
+    void listChatSessions()
       .then(setSessions)
       .catch((err) => {
         setStatusMessage(err instanceof Error ? err.message : "Failed to load sessions.");
       });
-  }, [token]);
+  }, [user]);
 
   function navigate(next: ActiveRoute) {
+    if (next === "chat" || next === "repository") {
+      setIntendedRoute(next);
+    }
     setRoute(next);
-    const nextPath = next === "repository" ? "/repository" : "/";
+    const pathMap: Record<ActiveRoute, string> = {
+      chat: "/",
+      repository: "/repository",
+      login: "/login",
+      register: "/register",
+    };
+    const nextPath = pathMap[next];
     if (window.location.pathname !== nextPath) {
       window.history.pushState({}, "", nextPath);
     }
@@ -109,10 +141,10 @@ export function App() {
   }
 
   async function handleSelectSession(sessionId: string) {
-    if (!token) return;
+    if (!user) return;
     setStatusMessage(null);
     try {
-      const detail = await getChatSession(token, sessionId);
+      const detail = await getChatSession(sessionId);
       setActiveSession(detail);
       const latest = detail.versions[detail.versions.length - 1] ?? null;
       setSelectedVersionId(latest ? latest.version_id : null);
@@ -150,10 +182,9 @@ export function App() {
   async function submitPrompt() {
     const trimmed = prompt.trim();
     if (!trimmed || submitting) return;
-    if (!token) {
-      setStatusMessage("Sign in with a valid bearer token to start an authenticated chat session.");
-      setAuthError(null);
-      setAuthModalOpen(true);
+    if (!user) {
+      setIntendedRoute("chat");
+      navigate("login");
       return;
     }
 
@@ -168,7 +199,7 @@ export function App() {
     try {
       let targetSessionId = activeSession?.session_id ?? null;
       if (!targetSessionId) {
-        const created = await createChatSession(token);
+        const created = await createChatSession();
         targetSessionId = created.session_id;
       }
 
@@ -179,7 +210,6 @@ export function App() {
           : null);
 
       await streamChatMessage(
-        token,
         targetSessionId,
         trimmed,
         currentAttachments,
@@ -203,7 +233,7 @@ export function App() {
         },
       );
 
-      const refreshed = await listChatSessions(token);
+      const refreshed = await listChatSessions();
       setSessions(refreshed);
     } catch (err) {
       setOptimisticUserPrompt(null);
@@ -227,12 +257,11 @@ export function App() {
   }
 
   async function handleVerifyVersion(versionId: string) {
-    if (!token || !activeSession) return;
+    if (!user || !activeSession) return;
     setVerifyingVersionId(versionId);
     setStatusMessage(null);
     try {
       const updatedVersion = await verifyWorkspaceVersion(
-        token,
         activeSession.session_id,
         versionId,
       );
@@ -254,11 +283,10 @@ export function App() {
   }
 
   async function handleDownloadZip(version: WorkspaceVersion) {
-    if (!token || !activeSession) return;
+    if (!user || !activeSession) return;
     setStatusMessage(null);
     try {
       await downloadWorkspaceZip(
-        token,
         activeSession.session_id,
         version.version_id,
         version.version_number,
@@ -276,11 +304,11 @@ export function App() {
 
   async function handleConfirmHandoff(e: FormEvent) {
     e.preventDefault();
-    if (!token || !activeSession || !handoffModalVersion || handoffSubmitting) return;
+    if (!user || !activeSession || !handoffModalVersion || handoffSubmitting) return;
     setHandoffSubmitting(true);
     setHandoffError(null);
     try {
-      const result = await handoffToRepository(token, activeSession.session_id, {
+      const result = await handoffToRepository(activeSession.session_id, {
         repo_path: handoffRepo.trim(),
         target_ref: handoffRef.trim(),
         task: handoffTask.trim(),
@@ -297,23 +325,32 @@ export function App() {
     }
   }
 
-  async function handleSignInSubmit(e: FormEvent) {
-    e.preventDefault();
-    const cleaned = tokenDraft.trim();
-    if (!cleaned || authChecking) return;
-    setAuthChecking(true);
-    setAuthError(null);
-    const result = await verifyBearerToken(cleaned);
-    setAuthChecking(false);
-    if (!result.valid) {
-      setAuthError(result.error ?? "Invalid bearer token.");
-      return;
+  async function handleSignOut() {
+    try {
+      await logoutAccount();
+    } finally {
+      setUser(null);
+      setSessions([]);
+      setActiveSession(null);
+      setSelectedVersionId(null);
+      setActiveHandoff(null);
+      setStatusMessage(null);
     }
-    setToken(cleaned);
-    setTokenDraft("");
-    setAuthError(null);
-    setAuthModalOpen(false);
-    setStatusMessage(null);
+  }
+
+  if (route === "login" || route === "register") {
+    return (
+      <AuthPage
+        mode={route}
+        onSuccess={(authenticatedUser) => {
+          setUser(authenticatedUser);
+          setStatusMessage(null);
+          navigate(intendedRoute);
+        }}
+        onSwitchMode={(nextMode) => navigate(nextMode)}
+        onBack={() => navigate(intendedRoute)}
+      />
+    );
   }
 
   const versions = activeSession?.versions ?? [];
@@ -449,7 +486,7 @@ export function App() {
 
         <div className="sidebar-section-label">Recent conversations</div>
         <ul className="conversation-list">
-          {token ? (
+          {user ? (
             sessions.length === 0 ? (
               <li className="conversation-empty">No sessions yet</li>
             ) : (
@@ -552,27 +589,36 @@ export function App() {
             </nav>
           </div>
 
-          <button
-            type="button"
-            className="sign-in-btn"
-            onClick={() => {
-              if (token) {
-                setToken(null);
-                setActiveSession(null);
-                setSelectedVersionId(null);
-              } else {
-                setAuthError(null);
-                setAuthModalOpen(true);
-              }
-            }}
-          >
-            {token ? "Signed in" : "Sign in"}
-          </button>
+          <div className="header-right">
+            {user ? (
+              <div className="account-controls">
+                <span className="account-email" data-testid="account-email">
+                  {user.email ?? user.account_id}
+                </span>
+                <button
+                  type="button"
+                  className="sign-in-btn"
+                  onClick={() => void handleSignOut()}
+                >
+                  Sign out
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="sign-in-btn"
+                disabled={!authChecked}
+                onClick={() => navigate("login")}
+              >
+                Sign in
+              </button>
+            )}
+          </div>
         </header>
 
         <main className={`workspace${hasConversation && route === "chat" ? " is-active-chat" : ""}`}>
           {route === "repository" ? (
-            <RepositoryView token={token} activeHandoff={activeHandoff} />
+            <RepositoryView user={user} activeHandoff={activeHandoff} />
           ) : !hasConversation ? (
             <div className="welcome-group">
               <h1 className="welcome-heading">What are you building?</h1>
@@ -696,43 +742,6 @@ export function App() {
           )}
         </main>
       </div>
-
-      {authModalOpen && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Sign in">
-          <form className="modal-card" onSubmit={handleSignInSubmit}>
-            <h3>Sign in to Revora</h3>
-            <p>Enter a bearer token configured on the local backend (for example revora-dev-token).</p>
-            <input
-              type="password"
-              className="modal-input"
-              value={tokenDraft}
-              onChange={(e) => setTokenDraft(e.target.value)}
-              placeholder="Bearer token"
-              autoFocus
-            />
-            {authError && (
-              <p className="modal-error" role="alert">
-                {authError}
-              </p>
-            )}
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="modal-btn-secondary"
-                onClick={() => {
-                  setAuthError(null);
-                  setAuthModalOpen(false);
-                }}
-              >
-                Cancel
-              </button>
-              <button type="submit" className="modal-btn-primary" disabled={authChecking}>
-                {authChecking ? "Checking…" : "Save token"}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
 
       {handoffModalVersion && (
         <div

@@ -42,6 +42,7 @@ def test_staging_smoke_backup_restore_and_rollback(tmp_path: Path):
             repo_path="fixtures/totals-discount",
         ),
         job_id="job-ops-seed",
+        owner_subject="local-operator",
     )
     assert seeded.stage == "queued"
 
